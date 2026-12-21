@@ -1,6 +1,6 @@
 // codebubble: select code in an IDE -> comic speech bubble explains it (Haiku via your `claude` CLI).
 // Build: swiftc -O codebubble.swift -o codebubble   Run: ./codebubble   Test: ./codebubble --demo 'code'
-// Needs Accessibility permission for the terminal you run it from.
+// Needs Accessibility permission for codebubble itself (the app built by ./build-app.sh), not for your terminal.
 import Cocoa
 import ApplicationServices
 
@@ -40,7 +40,7 @@ func frameSnippet(title: String, snippet: String) -> String {
     "<window_title>\(neutralizeTags(title))</window_title>\n<snippet>\n\(neutralizeTags(snippet))\n</snippet>"
 }
 
-struct ClaudeExe { let resolved: String, foundDir: String } // foundDir: where it was found (npm/nvm keep `node` beside it)
+struct ClaudeExe { let resolved: String, foundDir: String, found: String } // found/foundDir: the path as found (not symlink-resolved; npm/nvm keep `node` beside it)
 struct ClaudeError: Error { let message: String }
 
 private func attrsOK(_ path: String, uid: uid_t, checkMode: Bool) -> Bool {
@@ -61,7 +61,7 @@ func trustedClaude(_ candidate: String, uid: uid_t = getuid()) -> ClaudeExe? {
           attrsOK(resolved, uid: uid, checkMode: true), attrsOK(dir(resolved), uid: uid, checkMode: true),
           attrsOK(dir(candidate), uid: uid, checkMode: true) else { return nil } // the symlink's own directory too
     if resolved != candidate, !attrsOK(candidate, uid: uid, checkMode: false) { return nil } // the symlink itself
-    return ClaudeExe(resolved: resolved, foundDir: dir(candidate))
+    return ClaudeExe(resolved: resolved, foundDir: dir(candidate), found: candidate)
 }
 
 // Resolved once at startup, never through `env`/the inherited PATH order.
@@ -107,6 +107,20 @@ func drain(_ h: FileHandle, into c: Capture) { // read until EOF; call on its ow
 func stderrSnippet(_ data: Data, maxChars: Int = 500) -> String {
     String(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).suffix(maxChars))
         .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+// `UUID(uuidString:)` alone isn't enough: require exactly 36 ASCII bytes so nothing (e.g. a newline) rides along.
+func isValidSessionID(_ s: String) -> Bool {
+    s.utf8.count == 36 && s.unicodeScalars.allSatisfy { $0.isASCII } && UUID(uuidString: s) != nil
+}
+
+// POSIX single quotes: nothing is expanded inside them; a literal `'` becomes `'\''`.
+func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+// The resumed chat holds untrusted snippet text, so it must not get Bash/WebFetch, MCP, hooks, CLAUDE.md or auto-approval.
+func resumeCommand(workDir: String, claudePath: String, sessionID: String) -> String? {
+    guard isValidSessionID(sessionID) else { return nil }
+    return "cd \(shellQuote(workDir)) && \(shellQuote(claudePath)) --resume \(sessionID) --model haiku --restricted --strict-mcp-config --safe-mode --permission-mode manual"
 }
 
 // MARK: - End pure logic
@@ -206,7 +220,7 @@ final class ClaudeRun {
     }
 }
 
-// `done` runs on a background queue, at most once, and never after cancel(). persist=false is an extension point for --no-session-persistence.
+// `done` runs on a background queue, at most once, and never after cancel(). persist=false adds --no-session-persistence (no transcript, can't be resumed).
 @discardableResult
 func runClaude(input: String, persist: Bool = true, done: @escaping (ClaudeOutcome) -> Void) -> ClaudeRun {
     let run = ClaudeRun(done)
@@ -248,27 +262,37 @@ func runClaude(input: String, persist: Bool = true, done: @escaping (ClaudeOutco
     return run
 }
 
-var shown: String?, pending: String?, since = Date(), sid: String?
-var cache: [String: (String, String?)] = [:]
+let askTitle = "Do you want to ask more?"
+var shown: String?, pending: String?, since = Date()
+var shownText = "", lastAt = NSPoint.zero // the explanation in the bubble, and where the bubble sits
+var curInput: String? // framed snippet+title of `shown`, reused to seed a resumable chat
+var cache: [String: String] = [:] // explanation text only; ordinary selections leave no transcript
+var sessions: [String: String] = [:] // snippet -> session ID, once its chat was opened
 let bubble = Bubble()
 
 var inflight: ClaudeRun?
 func cancelInflight() { inflight?.cancel(); inflight = nil }
+var seed: ClaudeRun? // the "ask more" call that creates the resumable session
+func cancelSeed() {
+    guard let s = seed else { return }
+    s.cancel(); seed = nil; bubble.button.title = askTitle; bubble.button.isEnabled = true
+}
 
 func handle(_ t: String, _ title: String) {
     shown = t
-    cancelInflight()
-    let at = NSEvent.mouseLocation
-    if let c = cache[t] { sid = c.1; bubble.show(c.0, canAsk: c.1 != nil, at: at); return }
-    sid = nil; bubble.show("Thinking…", canAsk: false, at: at)
+    cancelInflight(); cancelSeed()
+    let at = NSEvent.mouseLocation, input = frameSnippet(title: title, snippet: String(t.prefix(4000)))
+    curInput = input; lastAt = at
+    if let c = cache[t] { shownText = c; bubble.show(c, canAsk: true, at: at); return }
+    shownText = ""; bubble.show("Thinking…", canAsk: false, at: at)
     var run: ClaudeRun?
-    run = runClaude(input: frameSnippet(title: title, snippet: String(t.prefix(4000)))) { outcome in
+    run = runClaude(input: input, persist: false) { outcome in
         DispatchQueue.main.async {
             guard let r = run, !r.isCancelled, shown == t else { return } // cancelled or selection moved on
             inflight = nil
             switch outcome {
-            case .success(let text, let id): cache[t] = (text, id); sid = id; bubble.show(text, canAsk: id != nil, at: at)
-            case .failure(let msg): sid = nil; bubble.show(msg, canAsk: false, at: at) // errors are never cached
+            case .success(let text, _): cache[t] = text; shownText = text; bubble.show(text, canAsk: true, at: at)
+            case .failure(let msg): bubble.show(msg, canAsk: false, at: at) // errors are never cached
             }
         }
     }
@@ -281,6 +305,7 @@ func tick() {
     let cur = (t?.count ?? 0) >= 15 ? t : nil // ignore tiny selections: each one costs a model call
     if cur != pending {
         pending = cur; since = Date()
+        cancelSeed() // selection moved on: don't finish opening a chat for it
         if inflight != nil { cancelInflight(); shown = nil } // stale request: stop paying for it, allow a re-run
         if cur == nil { bubble.orderOut(nil); shown = nil }
         return
@@ -288,11 +313,46 @@ func tick() {
     if let c = cur, c != shown, Date().timeIntervalSince(since) >= 0.7 { handle(c, s!.1) }
 }
 
+func chatFailed(_ msg: String) { // keep the explanation, add a short note
+    bubble.show(shownText + "\n\nCouldn't open a chat: \(msg)", canAsk: true, at: lastAt)
+}
+
+// The command is passed to osascript as an argument (`item 1 of argv`), never spliced into AppleScript source.
+func openChat(_ id: String) {
+    let exe: ClaudeExe
+    switch claudeLookup {
+    case .failure(let e): chatFailed(e.message); return
+    case .success(let x): exe = x
+    }
+    guard let cmd = resumeCommand(workDir: workDir, claudePath: exe.found, sessionID: id) else { chatFailed("invalid session ID."); return }
+    let q = Process(), err = Pipe(); q.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    q.arguments = ["-e", "on run argv", "-e", "tell application \"Terminal\"", "-e", "activate",
+                   "-e", "do script (item 1 of argv)", "-e", "end tell", "-e", "end run", cmd]
+    q.standardOutput = FileHandle.nullDevice; q.standardError = err
+    q.terminationHandler = { p in
+        let s = stderrSnippet(err.fileHandleForReading.readDataToEndOfFile())
+        if p.terminationStatus != 0 { DispatchQueue.main.async { chatFailed(s.isEmpty ? "osascript failed." : s) } }
+    }
+    do { try q.run() } catch { chatFailed("couldn't run osascript: \(error.localizedDescription)") }
+}
+
 bubble.onAsk = {
-    guard let id = sid, id.range(of: "^[0-9a-f-]{36}$", options: .regularExpression) != nil else { return } // id goes into a shell string
-    let q = Process(); q.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-    q.arguments = ["-e", "tell application \"Terminal\"\nactivate\ndo script \"cd ~/.codebubble && claude --resume \(id) --model haiku\"\nend tell"]
-    try? q.run()
+    guard seed == nil, let t = shown, let input = curInput else { return }
+    if let id = sessions[t] { openChat(id); return } // already seeded: don't pay again
+    bubble.button.isEnabled = false; bubble.button.title = "Opening a chat…"
+    var run: ClaudeRun?
+    run = runClaude(input: input, persist: true) { outcome in // same input: repeats the explanation, but in a resumable session
+        DispatchQueue.main.async {
+            guard let r = run, !r.isCancelled, shown == t else { return } // cancelled or selection moved on
+            seed = nil; bubble.button.title = askTitle; bubble.button.isEnabled = true
+            switch outcome {
+            case .success(_, let id?) where isValidSessionID(id): sessions[t] = id; openChat(id)
+            case .success: chatFailed("no session ID returned.")
+            case .failure(let msg): chatFailed(msg)
+            }
+        }
+    }
+    seed = run
 }
 
 try? FileManager.default.createDirectory(atPath: workDir, withIntermediateDirectories: true)
@@ -305,7 +365,7 @@ if args.count > 2, args[1] == "--demo" {
     handle(args[2], "demo")
 } else {
     guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary) else {
-        print("Grant Accessibility to this terminal (System Settings > Privacy & Security), then rerun."); exit(1)
+        print("Grant Accessibility to codebubble (the app built by ./build-app.sh) in System Settings > Privacy & Security, then rerun."); exit(1)
     }
     Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in tick() }
 }
